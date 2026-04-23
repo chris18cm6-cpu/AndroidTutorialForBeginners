@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+INPUT="${*:-}"
+if [[ -z "$INPUT" ]]; then
+  INPUT="$(cat)"
+fi
+
+if [[ -n "${CODEX_BRAIN_CMD:-}" ]]; then
+  # External planner must emit JSON only.
+  eval "$CODEX_BRAIN_CMD" <<<"$INPUT"
+  exit 0
+fi
+
+# Deterministic fallback planner.
+if [[ "$INPUT" =~ ^create[[:space:]]+script[[:space:]]+([^[:space:]]+)[[:space:]]+(.+) ]]; then
+  target="${BASH_REMATCH[1]}"
+  content="${BASH_REMATCH[2]}"
+  jq -cn --arg action "create_script" --arg target "$target" --arg content "$content" '{action:$action,target:$target,content:$content,next:"stop"}'
+elif [[ "$INPUT" =~ ^create[[:space:]]+file[[:space:]]+([^[:space:]]+)[[:space:]]+(.+) ]]; then
+  target="${BASH_REMATCH[1]}"
+  content="${BASH_REMATCH[2]}"
+  jq -cn --arg action "create_file" --arg target "$target" --arg content "$content" '{action:$action,target:$target,content:$content,next:"stop"}'
+elif [[ "$INPUT" =~ ^edit[[:space:]]+file[[:space:]]+([^[:space:]]+)[[:space:]]+(.+) ]]; then
+  target="${BASH_REMATCH[1]}"
+  content="${BASH_REMATCH[2]}"
+  jq -cn --arg action "edit_file" --arg target "$target" --arg content "$content" '{action:$action,target:$target,content:$content,next:"stop"}'
+elif [[ "$INPUT" =~ ^backup[[:space:]]+file[[:space:]]+(.+) ]]; then
+  target="${BASH_REMATCH[1]}"
+  jq -cn --arg action "backup_file" --arg target "$target" '{action:$action,target:$target,content:"",next:"stop"}'
+else
+  jq -cn --arg content "$INPUT" '{action:"create_file",target:"notes/latest_request.txt",content:$content,next:"stop"}'
+fi
