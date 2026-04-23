@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+MEMORY_DIR="$ROOT_DIR/memory"
+CHECKPOINT_DIR="$ROOT_DIR/checkpoints"
+LOG_DIR="$ROOT_DIR/logs/executions"
+SCHEMA_FILE="$ROOT_DIR/schema/plan.schema.jq"
+
+mkdir -p "$MEMORY_DIR" "$CHECKPOINT_DIR" "$LOG_DIR"
+
+init_memory_file() {
+  local file="$1"
+  local default_json="$2"
+  if [[ ! -f "$file" ]]; then
+    printf '%s\n' "$default_json" > "$file"
+  fi
+}
+
+init_memory_file "$MEMORY_DIR/state.json" '{"active_goal":"","current_step":0,"last_action":"","status":"idle"}'
+init_memory_file "$MEMORY_DIR/goals.json" '{"goal_id":"","description":"","status":"idle"}'
+init_memory_file "$MEMORY_DIR/context.json" '{"recent_inputs":[],"recent_outputs":[],"tool_usage":[]}'
+
+log_file="$LOG_DIR/$(date -u +%F).log"
+
+create_checkpoint() {
+  local next_id
+  next_id="$(find "$CHECKPOINT_DIR" -maxdepth 1 -type d -name 'cp_*' | sed 's#.*/cp_##' | sort | tail -n1)"
+  if [[ -z "$next_id" ]]; then
+    next_id=1
+  else
+    next_id=$((10#$next_id + 1))
+  fi
+  local cp_name
+  cp_name="cp_$(printf '%04d' "$next_id")"
+  mkdir -p "$CHECKPOINT_DIR/$cp_name"
+  cp "$MEMORY_DIR/state.json" "$CHECKPOINT_DIR/$cp_name/state.json"
+  cp "$MEMORY_DIR/goals.json" "$CHECKPOINT_DIR/$cp_name/goals.json"
+  cp "$MEMORY_DIR/context.json" "$CHECKPOINT_DIR/$cp_name/context.json"
+  ln -sfn "$cp_name" "$CHECKPOINT_DIR/latest"
+  printf '%s' "$cp_name"
+}
+
+update_state() {
+  local key="$1"
+  local value="$2"
+  local tmp
+  tmp="$(mktemp)"
+  jq --arg k "$key" --arg v "$value" '.[$k]=$v' "$MEMORY_DIR/state.json" > "$tmp"
+  mv "$tmp" "$MEMORY_DIR/state.json"
+}
+
+append_context_array() {
+  local key="$1"
+  local value="$2"
+  local tmp
+  tmp="$(mktemp)"
+  jq --arg k "$key" --arg v "$value" '.[$k] = (.[$k] + [$v] | if length > 20 then .[-20:] else . end)' "$MEMORY_DIR/context.json" > "$tmp"
+  mv "$tmp" "$MEMORY_DIR/context.json"
+}
+
+INPUT="${*:-}"
+if [[ -z "$INPUT" ]]; then
+  INPUT="$(cat)"
+fi
+
+append_context_array "recent_inputs" "$INPUT"
+update_state "status" "planning"
+
+PLAN_JSON="$($ROOT_DIR/bin/codex-brain "$INPUT")"
+
+if ! jq -e . >/dev/null <<<"$PLAN_JSON"; then
+  printf '%s | ERROR | invalid_json_from_brain\n' "$(date -u +%FT%TZ)" >> "$log_file"
+  echo "Rejected: planner returned invalid JSON" >&2
+  exit 1
+fi
+
+if ! jq -e -f "$SCHEMA_FILE" >/dev/null <<<"$PLAN_JSON"; then
+  printf '%s | ERROR | schema_validation_failed | %s\n' "$(date -u +%FT%TZ)" "$PLAN_JSON" >> "$log_file"
+  echo "Rejected: plan violates schema" >&2
+  exit 1
+fi
+
+if jq -e 'if has("steps") then any(.steps[]; .action == "edit_file" or .action == "backup_file") else (.action == "edit_file" or .action == "backup_file") end' >/dev/null <<<"$PLAN_JSON"; then
+  cp_id="$(create_checkpoint)"
+  printf '%s | CHECKPOINT | %s\n' "$(date -u +%FT%TZ)" "$cp_id" >> "$log_file"
+fi
+
+update_state "status" "executing"
+$ROOT_DIR/bin/codex-exec "$PLAN_JSON"
+
+last_action="$(jq -r 'if has("steps") then .steps[-1].action else .action end' <<<"$PLAN_JSON")"
+update_state "last_action" "$last_action"
+update_state "status" "idle"
+
+append_context_array "recent_outputs" "$PLAN_JSON"
+append_context_array "tool_usage" "$last_action"
+
+printf '%s | OK | %s\n' "$(date -u +%FT%TZ)" "$PLAN_JSON" >> "$log_file"
+echo "$PLAN_JSON"
